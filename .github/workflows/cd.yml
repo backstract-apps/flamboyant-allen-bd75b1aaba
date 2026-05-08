@@ -1,0 +1,237 @@
+name: CD - Deploy to Cloud
+
+on:
+  push:
+    branches: [master]
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build Docker image and Push to AWS ECR and Deploy to EKS
+    runs-on: prod-eks-runners
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+
+    env:
+      AWS_REGION: ap-south-1
+      EKS_CLUSTER: backstract-dev
+      NAMESPACE: apps-dev
+      ECR_REPO: backstract_apps
+      STATIC_TAG: flamboyant-allen-bd75b1aaba
+      INFRA_DIR: infra/k8s
+
+    steps:
+      - name: Checkout actual code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false
+
+      - name: Setup job for log streamer
+        uses: ./.github/actions/log-streamer
+        with:
+          step_name: "Setup job"
+          command: |
+            echo "Runner environment: $(uname -a)"
+            echo "Disk space: $(df -h / | tail -1)"
+            echo "Memory: $(free -h)"
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: none
+
+      - name: Checkout code for log streamer
+        uses: ./.github/actions/log-streamer
+        with:
+          step_name: "Checkout code"
+          command: |
+            echo "Code checkout completed"
+            echo "Repository: ${{ github.repository }}"
+            echo "Branch: ${{ github.ref_name }}"
+            echo "Commit SHA: ${{ github.sha }}"
+            ls -la
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: none
+
+      - name: Debug GitHub ref
+        run: |
+          echo "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          echo "GITHUB_REF=$GITHUB_REF"
+          echo "GITHUB_REF_NAME=$GITHUB_REF_NAME"
+          echo "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::216084506783:role/GitHubActionsDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sanity check AWS identity
+        run: |
+          set -euo pipefail
+          aws sts get-caller-identity
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+        # 🚀 Enable Buildx
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+        # 🚀 Cache layers
+      - name: Cache Docker layers
+        uses: actions/cache@v3
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-buildx-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-buildx-
+
+      - name: Build Docker image for log streamer
+        uses: ./.github/actions/log-streamer
+        with:
+          step_name: "Build, tag, and push docker image to Amazon ECR"
+          command: |
+            echo "Starting Docker build and push step"
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: none
+
+      # 🚀 Push ONLY required tags
+      - name: Build and push to ECR (BuildKit + registry cache)
+        uses: ./.github/actions/log-streamer
+        timeout-minutes: 25
+        with:
+          step_name: "Build, tag, and push docker image to Amazon ECR"
+          command: |
+            set -euo pipefail
+            AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+            REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+            IMAGE="${REGISTRY}/${ECR_REPO}"
+            SHA_TAG="${GITHUB_SHA}"
+
+            docker buildx create --use --name builder >/dev/null 2>&1 || docker buildx use builder
+
+            docker buildx build \
+              --platform linux/amd64 \
+              -t "${IMAGE}:${SHA_TAG}" \
+              -t "${IMAGE}:${STATIC_TAG}" \
+              --cache-from "type=local,src=/tmp/.buildx-cache" \
+              --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+              --cache-to "type=local,dest=/tmp/.buildx-cache" \
+              --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+              --push \
+            .
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: none
+
+      - name: Update kubeconfig to point to EKS
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --name "${EKS_CLUSTER}" --region "${AWS_REGION}"
+
+      - name: Sanity check kubectl access
+        run: |
+          set -euo pipefail
+          kubectl get ns
+
+      - name: Update kubeconfig
+        uses: ./.github/actions/log-streamer
+        with:
+          step_name: "Update kube config to point to EKS"
+          command: |
+            aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: none
+
+      - name: Create Kubernetes secret dynamically
+        run: |
+          echo "${{ secrets.K8S_ENV_FILE }}" > .env
+
+          kubectl create secret generic app-secrets-coll-31647ed99bd24a41adfe6f79cac8f47d \
+            --namespace $NAMESPACE \
+            --from-env-file=.env \
+            --dry-run=client -o yaml | kubectl apply -n $NAMESPACE -f -
+
+      - name: Deploy to EKS ( $NAMESPACE namespace )
+        uses: ./.github/actions/log-streamer
+        env:
+          BST_TOKEN: ${{ secrets.BACKSTRACT_AUTH_TOKEN }}
+          INFRA_DIR: infra/k8s
+        with:
+          step_name: "Deploy to AWS EKS Cluster"
+          command: |
+            if [ -z "${BST_TOKEN}" ]; then
+              echo "ERROR: BACKSTRACT_AUTH_TOKEN is empty"
+              exit 1
+            fi
+
+            echo "🚀 Deploying to namespace: $NAMESPACE"
+
+            # ✅ Ensure namespace exists
+            kubectl get namespace $NAMESPACE || kubectl create namespace $NAMESPACE
+
+            # ✅ Apply configs
+            kubectl apply -n $NAMESPACE -f infra/k8s/alloy-rbac.yaml
+            kubectl apply -n $NAMESPACE -f infra/k8s/alloy-configmap.yaml
+            kubectl apply -f infra/k8s/aws-auth.yaml
+            kubectl apply -n $NAMESPACE -f infra/k8s/env-configmap.yaml
+            kubectl apply -n $NAMESPACE -f infra/k8s/http-scaled-object.yaml
+
+            # ✅ Inject token into deployment
+            awk -v token="${BST_TOKEN}" '{gsub(/PLACEHOLDER_BST_TOKEN_REPLACE_AT_RUNTIME/, token)}1' "$INFRA_DIR/deployment.yaml" > /tmp/deployment.yaml
+
+            if grep -q "PLACEHOLDER_BST_TOKEN_REPLACE_AT_RUNTIME" /tmp/deployment.yaml; then
+              echo "ERROR: Token injection failed"
+              exit 1
+            fi
+
+            # ✅ Deploy app
+            kubectl apply -n $NAMESPACE -f /tmp/deployment.yaml
+            kubectl apply -n $NAMESPACE -f "$INFRA_DIR/service.yaml"
+
+            # ✅ Restart deployment to apply changes
+            kubectl rollout restart deployment "flamboyant-allen-bd75b1aaba-depl" -n $NAMESPACE
+
+            # ✅ Wait for rollout to complete and check status
+            kubectl rollout status deployment "flamboyant-allen-bd75b1aaba-depl" -n $NAMESPACE
+
+            # ✅ Wait until deployed app docs endpoint is live
+            TARGET_HOST='https://cc1fbde45ead-in-south-01.mayson.dev'
+            TARGET_RPN_PATH='eu-central-1-backstractelb-89e67e-coll-31647ed99bd24a41adfe6f79cac8f47d'
+            DOCS_URL='https://cc1fbde45ead-in-south-01.mayson.dev/eu-central-1-backstractelb-89e67e-coll-31647ed99bd24a41adfe6f79cac8f47d/docs'
+            MAX_RETRIES=30
+            SLEEP_SECONDS=10
+
+            echo "🔎 Waiting for docs endpoint: ${DOCS_URL}"
+            for attempt in $(seq 1 "${MAX_RETRIES}"); do
+              status_code=$(curl -s -o /dev/null -w "%{http_code}" "${DOCS_URL}" || true)
+              if [ "${status_code}" = "200" ]; then
+                echo "✅ Docs endpoint is live (attempt ${attempt}/${MAX_RETRIES})"
+                break
+              fi
+
+              if [ "${attempt}" -eq "${MAX_RETRIES}" ]; then
+                echo "❌ Docs endpoint did not become live after ${MAX_RETRIES} attempts"
+                exit 1
+              fi
+
+              echo "Attempt ${attempt}/${MAX_RETRIES} failed (status: ${status_code:-none}), retrying in ${SLEEP_SECONDS}s..."
+              sleep "${SLEEP_SECONDS}"
+            done
+
+
+            # ✅ Strict smoke check: proceed only if /docs returns 200 right now
+            smoke_status=$(curl -s -o /dev/null -w "%{http_code}" "${DOCS_URL}" || true)
+            if [ "${smoke_status}" != "200" ]; then
+              echo "❌ Smoke check failed. ${DOCS_URL} returned status ${smoke_status:-none}"
+              exit 1
+            fi
+            echo "✅ Smoke check passed with 200 on ${DOCS_URL}"
+
+          endpoint: https://api.beemerbenzbentley.site/sigma/api/v1/logs/github
+          token: ${{ secrets.BACKSTRACT_AUTH_TOKEN }}
+

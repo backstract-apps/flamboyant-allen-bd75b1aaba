@@ -1,0 +1,24 @@
+kind: HTTPScaledObject
+apiVersion: http.keda.sh/v1alpha1
+metadata:
+  name: flamboyant-allen-bd75b1aaba-scaler
+  namespace: apps-dev
+spec:
+  hosts:
+    - cc1fbde45ead-in-south-01.mayson.dev
+  pathPrefixes:
+    - /eu-central-1-backstractelb-89e67e-coll-31647ed99bd24a41adfe6f79cac8f47d/ # e.g. /infallible-naveen-... flamboyant-allen-bd75b1aaba/
+  scaleTargetRef:
+    name: flamboyant-allen-bd75b1aaba-depl
+    kind: Deployment
+    apiVersion: apps/v1
+    service: flamboyant-allen-bd75b1aaba-srv # e.g. coll-8a2a...-srv
+    port: 80
+  replicas:
+    min: 0
+    max: 10
+  scaledownPeriod: 604800 #inseconds
+  scalingMetric:
+    requestRate:
+      targetValue: 100
+      window: 1m

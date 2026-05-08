@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: flamboyant-allen-bd75b1aaba-srv
+  namespace: apps-dev
+spec:
+  selector:
+    app: flamboyant-allen-bd75b1aaba
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 7070
+  type: ClusterIP
